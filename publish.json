@@ -8,10 +8,12 @@
   "announcement": null,
   "licenceRequired": false,
   "release": {
-    "version": "2.9.0",
+    "version": "2.10.0",
     "date": "2026-12-01",
     "notes": [
-      "Nouveau : Export Quadra — place le n° de facture (au lieu du n° comptable ACxxxxxx) dans la colonne Pièce. Sur la page Export comptable, bouton « Corriger export Quadra » : sélectionnez le ZIP (ou l'ASCII) produit par MEG, le n° de facture est récupéré dans MEG (repli sur le FEC), le fichier corrigé est retéléchargé, PDF inchangés."
+      "Nouveau : Export Quadra — place le n° de facture (au lieu du n° comptable ACxxxxxx) dans la colonne Pièce.",
+      "À la volée : sur la page Export comptable, un clic sur « Télécharger les fichiers » d'un export Quadra renvoie directement le fichier corrigé (un seul téléchargement). Les exports FEC et autres formats sont laissés intacts. En cas de souci, le téléchargement normal de MEG est conservé.",
+      "Le n° de facture est récupéré dans MEG (par n° comptable). Un bouton « Corriger un export Quadra (fichier) » permet aussi de corriger un ZIP/ASCII déjà enregistré. Les PDF ne sont jamais modifiés."
     ]
   },
   "defaultMatches": [

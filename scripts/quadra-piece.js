@@ -1,21 +1,27 @@
 // ==UserScript==
 // @name         Export Quadra : n° de facture dans la colonne Pièce
 // @namespace    https://nicolas.chassard/meg
-// @version      1.0.0
-// @description  v1.0.0 (2026-12-01) : sur la page Export comptable de MEG, corrige un export Quadra (ASCII) en plaçant le
-//               n° de facture (au lieu du n° comptable ACxxxxxx) dans le champ de référence de fin de ligne. Le n° de
-//               facture est lu dans MEG (numeroFacture par n° comptable) ; repli sur le FEC fourni. Les PDF ne changent pas.
+// @version      1.1.0
+// @description  v1.1.0 (2026-12-01) : sur la page Export comptable de MEG, corrige à la volée les exports Quadra. Quand on
+//               clique sur « Télécharger les fichiers » pour un export au format Quadra, le n° de facture est placé dans le
+//               champ de référence de fin de ligne (à la place du n° comptable ACxxxxxx) ; le fichier téléchargé est déjà
+//               corrigé. Les exports d'un autre format (FEC…) sont laissés intacts. Le n° de facture vient de MEG
+//               (numeroFacture par n° comptable). Un bouton « fichier » permet aussi de corriger un ZIP/ASCII déjà
+//               enregistré. Les PDF ne sont jamais modifiés.
 // @author       Nicolas
 // @match        https://mon-expert-en-gestion.fr/ec/*
-// @run-at       document-idle
+// @run-at       document-start
 // @noframes
 // ==/UserScript==
 
 // CHANGELOG
-// 1.0.0 (2026-12-01) — première version. Champ réécrit : positions 232..251 (20 caractères), clé = N° pièce (pos. 149,
-//                      10 car.). Résolution ACxxxxxx -> numeroFacture via /ac/rest/achats-simplifies (toutes pages),
-//                      repli sur EcritureLib du FEC (texte après le nom du fournisseur). Lecture/écriture ZIP en local
-//                      (DecompressionStream deflate-raw + archive « stockée »), aucun PDF modifié.
+// 1.1.0 (2026-12-01) — interception à la volée du bouton « Télécharger les fichiers » (XHR .../telechargement) : le ZIP
+//                      renvoyé par MEG est corrigé puis remis à la page, sans double téléchargement ; repli automatique
+//                      sur le téléchargement normal si la correction échoue. Détection du format : seuls les ASCII Quadra
+//                      (enregistrements « M » à largeur fixe) sont corrigés.
+// 1.0.0 (2026-12-01) — première version : correction manuelle d'un ZIP/ASCII sélectionné. Champ réécrit : positions
+//                      232..251 (20 car.), clé = N° pièce (pos. 149, 10 car.). Résolution ACxxxxxx -> numeroFacture via
+//                      /ac/rest/achats-simplifies ; repli FEC.
 
 (function () {
   'use strict';
@@ -28,16 +34,150 @@
   const CLE_DEB = 148; // champ N° pièce (clé = ACxxxxxx)
   const CLE_FIN = 158;
   const LAUNCH_ID = 'atm-quadra-launch';
+  const RE_DL = /\/ec\/rest\/entreprises\/[^/]+\/ecritures-comptables\/[0-9a-f-]{20,}\/telechargement\b/i;
+
+  // --------------------------------------------------------------------------
+  // Interception XHR : jeton + téléchargements Export comptable
+  // --------------------------------------------------------------------------
+  const X = XMLHttpRequest.prototype;
+  const origOpen = X.open;
+  const origSend = X.send;
+  const origSetHeader = X.setRequestHeader;
+  let headerTok = null;
+
+  // Compteur de créations de blob : sert de filet de sécurité au téléchargement (voir X.send).
+  let objUrlCount = 0;
+  const origCreateURL = URL.createObjectURL.bind(URL);
+  try {
+    URL.createObjectURL = function (b) {
+      objUrlCount++;
+      return origCreateURL(b);
+    };
+  } catch (e) {}
+
+  X.open = function (method, url) {
+    this.__url = String(url);
+    this.__get = String(method || 'GET').toUpperCase() === 'GET';
+    this.__dl = !this.__bypass && this.__get && RE_DL.test(this.__url);
+    this.__hdrs = {};
+    return origOpen.apply(this, arguments);
+  };
+  X.setRequestHeader = function (k, v) {
+    if (this.__hdrs) this.__hdrs[k] = v;
+    if (String(k).toLowerCase() === 'authorization' && /^Bearer /.test(v) && !this.__bypass) headerTok = v;
+    return origSetHeader.apply(this, arguments);
+  };
+  X.send = function (body) {
+    if (!this.__dl || window.__atmQuadraNoIntercept) return origSend.apply(this, arguments);
+    const xhr = this;
+    const url = this.__url;
+    const hdrs = this.__hdrs;
+    (async () => {
+      try {
+        const { u8, filename } = await telechargerBrut(url, hdrs);
+        let sortie = u8;
+        try {
+          const r = await corrigerPaquet(u8);
+          if (r.estQuadra && r.corrigees > 0) {
+            sortie = r.bytes;
+            let msg = 'Export Quadra : ' + r.corrigees + ' n° de facture placé(s) dans la colonne Pièce';
+            if (r.manques.length) msg += ' — ' + r.manques.length + ' pièce(s) sans n° (inchangée(s))';
+            toast(msg, 'ok');
+          }
+        } catch (e) {
+          // correction impossible → on laisse l'original (téléchargement normal)
+          toast('Export Quadra non corrigé (' + (e.message || e) + ') : fichier d\'origine conservé.', 'warn');
+        }
+        // Rend le fichier à la page ; si celle-ci ne déclenche pas le téléchargement, on le fait nous-mêmes (un seul).
+        const avant = objUrlCount;
+        completer(xhr, sortie, url, filename);
+        setTimeout(() => {
+          if (objUrlCount === avant) telecharger(filename, sortie);
+        }, 1500);
+      } catch (e) {
+        // repli : téléchargement normal de MEG
+        try {
+          origSend.call(xhr, body);
+        } catch (_) {}
+      }
+    })();
+  };
+
+  // Récupère l'arraybuffer d'un téléchargement avec les mêmes en-têtes que la page.
+  function telechargerBrut(url, hdrs) {
+    return new Promise((resolve, reject) => {
+      const x = new XMLHttpRequest();
+      x.__bypass = true;
+      x.open('GET', url);
+      x.responseType = 'arraybuffer';
+      x.withCredentials = true;
+      let aAuth = false;
+      for (const k in hdrs || {}) {
+        try {
+          origSetHeader.call(x, k, hdrs[k]);
+          if (k.toLowerCase() === 'authorization') aAuth = true;
+        } catch (e) {}
+      }
+      if (!aAuth) {
+        const t = token();
+        if (t) origSetHeader.call(x, 'Authorization', t);
+      }
+      x.timeout = 120000;
+      x.onload = () => {
+        if (x.status !== 200 || !x.response) return reject(new Error('HTTP ' + x.status));
+        const cd = x.getResponseHeader('content-disposition') || '';
+        const m = cd.match(/filename\*?=(?:UTF-8''|")?([^";]+)/i);
+        resolve({ u8: new Uint8Array(x.response), filename: m ? decodeURIComponent(m[1].trim()) : 'export.zip' });
+      };
+      x.onerror = x.ontimeout = () => reject(new Error('réseau'));
+      x.send();
+    });
+  }
+
+  // Pilote l'instance XHR de la page jusqu'à l'état « terminé » avec les octets fournis.
+  function completer(xhr, u8, url, filename) {
+    const ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    const rt = xhr.responseType;
+    const def = (p, v) => {
+      try {
+        Object.defineProperty(xhr, p, { configurable: true, get: () => v });
+      } catch (e) {}
+    };
+    def('readyState', 4);
+    def('status', 200);
+    def('statusText', 'OK');
+    def('responseURL', url);
+    const cd = 'attachment; filename="' + filename + '"';
+    const headers = 'content-type: application/octet-stream\r\ncontent-disposition: ' + cd + '\r\n';
+    xhr.getAllResponseHeaders = () => headers;
+    xhr.getResponseHeader = (n) => {
+      n = String(n).toLowerCase();
+      if (n === 'content-type') return 'application/octet-stream';
+      if (n === 'content-disposition') return cd;
+      return null;
+    };
+    const body = rt === 'blob' ? new Blob([ab], { type: 'application/octet-stream' }) : rt === 'text' || rt === '' ? latin1.decode(u8) : ab;
+    def('response', body);
+    if (rt === '' || rt === 'text') def('responseText', latin1.decode(u8));
+    const emit = (type, progress) => {
+      let ev;
+      try {
+        ev = new ProgressEvent(type, { lengthComputable: true, loaded: ab.byteLength, total: ab.byteLength });
+      } catch (e) {
+        ev = new Event(type);
+      }
+      try {
+        xhr.dispatchEvent(ev);
+      } catch (e) {}
+    };
+    emit('readystatechange');
+    emit('load', true);
+    emit('loadend', true);
+  }
 
   // --------------------------------------------------------------------------
   // Jeton + entreprise courante
   // --------------------------------------------------------------------------
-  let headerTok = null;
-  const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-  XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
-    if (String(k).toLowerCase() === 'authorization' && /^Bearer /.test(v) && !this.__atm) headerTok = v;
-    return origSetHeader.apply(this, arguments);
-  };
   function token() {
     try {
       const s = JSON.parse(sessionStorage.getItem('0-meg-front') || 'null');
@@ -54,13 +194,12 @@
       .match(/\/(?:ec|ac|portail|referentiel)\/rest\/entreprises\/([A-Z0-9]+___)/i);
     return m ? m[1] : null;
   }
-
   function getJson(path, ent) {
     return new Promise((resolve, reject) => {
       const tok = token();
-      if (!tok || !ent) return reject(new Error('Session MEG non détectée : rechargez la page (F5).'));
+      if (!tok || !ent) return reject(new Error('Session MEG non détectée (rechargez la page).'));
       const x = new XMLHttpRequest();
-      x.__atm = true;
+      x.__bypass = true;
       x.open('GET', API + path);
       x.withCredentials = true;
       origSetHeader.call(x, 'Authorization', tok);
@@ -68,20 +207,24 @@
       origSetHeader.call(x, 'Accept', 'application/json');
       x.timeout = 20000;
       x.onload = () => {
-        if (x.status !== 200) return reject(new Error('HTTP ' + x.status + ' sur ' + path.split('?')[0]));
+        if (x.status !== 200) return reject(new Error('HTTP ' + x.status + ' ' + path.split('?')[0]));
         try {
           resolve(JSON.parse(x.responseText));
         } catch (e) {
-          reject(new Error('Réponse illisible'));
+          reject(new Error('réponse illisible'));
         }
       };
-      x.onerror = x.ontimeout = () => reject(new Error('Erreur réseau sur ' + path.split('?')[0]));
+      x.onerror = x.ontimeout = () => reject(new Error('réseau'));
       x.send();
     });
   }
 
-  // ACxxxxxx -> numeroFacture, depuis les achats du dossier courant.
-  async function mapDepuisMeg(ent) {
+  // ACxxxxxx -> numeroFacture (achats du dossier), avec cache court.
+  let cacheMap = null;
+  let cacheAt = 0;
+  async function mapAchats() {
+    if (cacheMap && Date.now() - cacheAt < 300000) return cacheMap;
+    const ent = entreprise();
     const map = new Map();
     for (let page = 0; page < 400; page++) {
       const r = await getJson(`/ac/rest/achats-simplifies?page=${page}&size=50&sort=dateAjout,desc`, ent);
@@ -92,10 +235,12 @@
       }
       if (!r || page + 1 >= (r.totalPages || 1)) break;
     }
+    cacheMap = map;
+    cacheAt = Date.now();
     return map;
   }
 
-  // ACxxxxxx -> numeroFacture, repli depuis le FEC (texte après le nom du fournisseur dans EcritureLib).
+  // Repli FEC : ACxxxxxx -> n° facture (texte d'EcritureLib après le nom du fournisseur).
   function mapDepuisFEC(texte) {
     const map = new Map();
     const lignes = texte.split(/\r?\n/).filter((l) => l.length);
@@ -143,7 +288,6 @@
 
   async function unzip(u8) {
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-    // End Of Central Directory
     let eocd = -1;
     for (let i = u8.length - 22; i >= 0 && i >= u8.length - 22 - 65536; i--) {
       if (dv.getUint32(i, true) === 0x06054b50) {
@@ -151,7 +295,7 @@
         break;
       }
     }
-    if (eocd < 0) throw new Error('archive ZIP illisible (fin introuvable)');
+    if (eocd < 0) throw new Error('ZIP illisible');
     const nEnt = dv.getUint16(eocd + 10, true);
     let off = dv.getUint32(eocd + 16, true);
     const td = new TextDecoder('utf-8');
@@ -164,9 +308,7 @@
       const extraLen = dv.getUint16(off + 30, true);
       const commLen = dv.getUint16(off + 32, true);
       const lho = dv.getUint32(off + 42, true);
-      const nameBytes = u8.subarray(off + 46, off + 46 + nameLen);
-      const name = td.decode(nameBytes);
-      // local header → data
+      const name = td.decode(u8.subarray(off + 46, off + 46 + nameLen));
       const lNameLen = dv.getUint16(lho + 26, true);
       const lExtraLen = dv.getUint16(lho + 28, true);
       const dataStart = lho + 30 + lNameLen + lExtraLen;
@@ -174,36 +316,11 @@
       let data;
       if (method === 0) data = comp.slice();
       else if (method === 8) data = await inflateRaw(comp);
-      else throw new Error('compression ZIP non gérée (' + method + ') pour ' + name);
+      else throw new Error('compression ' + method + ' non gérée');
       files.push({ name, data });
       off += 46 + nameLen + extraLen + commLen;
     }
     return files;
-  }
-
-  function zipStore(files) {
-    const enc = new TextEncoder();
-    const chunks = [];
-    const central = [];
-    let offset = 0;
-    const u16 = (n) => new Uint8Array([n & 255, (n >> 8) & 255]);
-    const u32 = (n) => new Uint8Array([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >>> 24) & 255]);
-    for (const f of files) {
-      const nameB = enc.encode(f.name);
-      const crc = CRC(f.data);
-      const sz = f.data.length;
-      const local = [];
-      local.push(u32(0x04034b50), u16(20), u16(0), u16(0), u16(0), u16(0), u32(crc), u32(sz), u32(sz), u16(nameB.length), u16(0), nameB, f.data);
-      const localBytes = concat(local);
-      chunks.push(localBytes);
-      const cen = [];
-      cen.push(u32(0x02014b50), u16(20), u16(20), u16(0), u16(0), u16(0), u16(0), u32(crc), u32(sz), u32(sz), u16(nameB.length), u16(0), u16(0), u16(0), u16(0), u32(0), u32(offset), nameB);
-      central.push(concat(cen));
-      offset += localBytes.length;
-    }
-    const centralBytes = concat(central);
-    const eocd = concat([u32(0x06054b50), u16(0), u16(0), u16(files.length), u16(files.length), u32(centralBytes.length), u32(offset), u16(0)]);
-    return concat([concat(chunks), centralBytes, eocd]);
   }
 
   function concat(arrs) {
@@ -218,6 +335,27 @@
     return out;
   }
 
+  function zipStore(files) {
+    const enc = new TextEncoder();
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+    const u16 = (n) => new Uint8Array([n & 255, (n >> 8) & 255]);
+    const u32 = (n) => new Uint8Array([n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >>> 24) & 255]);
+    for (const f of files) {
+      const nameB = enc.encode(f.name);
+      const crc = CRC(f.data);
+      const sz = f.data.length;
+      const localBytes = concat([u32(0x04034b50), u16(20), u16(0), u16(0), u16(0), u16(0), u32(crc), u32(sz), u32(sz), u16(nameB.length), u16(0), nameB, f.data]);
+      chunks.push(localBytes);
+      central.push(concat([u32(0x02014b50), u16(20), u16(20), u16(0), u16(0), u16(0), u16(0), u32(crc), u32(sz), u32(sz), u16(nameB.length), u16(0), u16(0), u16(0), u16(0), u32(0), u32(offset), nameB]));
+      offset += localBytes.length;
+    }
+    const centralBytes = concat(central);
+    const eocd = concat([u32(0x06054b50), u16(0), u16(0), u16(files.length), u16(files.length), u32(centralBytes.length), u32(offset), u16(0)]);
+    return concat([concat(chunks), centralBytes, eocd]);
+  }
+
   const latin1 = {
     decode: (u8) => {
       let s = '';
@@ -228,8 +366,14 @@
   };
 
   // --------------------------------------------------------------------------
-  // Correction de l'ASCII
+  // Détection + correction de l'ASCII
   // --------------------------------------------------------------------------
+  // Un ASCII Quadra : enregistrements « M » à largeur fixe (>= 240), sans tabulation.
+  function estAsciiQuadra(ascii) {
+    const l = ascii.split(/\r?\n/).find((x) => x.length);
+    return !!l && l[0] === 'M' && l.length >= 240 && l.indexOf('\t') === -1;
+  }
+
   function corrigerAscii(ascii, map) {
     const crlf = ascii.includes('\r\n');
     let corrigees = 0;
@@ -237,7 +381,7 @@
     const sorties = ascii.split('\n').map((brute) => {
       const l = brute.replace(/\r$/, '');
       const fin = crlf && brute.endsWith('\r') ? '\r' : '';
-      if (l.length < CHAMP + 1) return l + fin;
+      if (l.length < CHAMP + 1 || l[0] !== 'M') return l + fin;
       const code = l.slice(CLE_DEB, CLE_FIN).trim().toUpperCase();
       if (!code) return l + fin;
       const fac = map.get(code);
@@ -254,6 +398,42 @@
     return { texte: sorties.join('\n'), corrigees, manques: [...manques] };
   }
 
+  // Corrige un paquet (ZIP ou ASCII brut). `fecTexte` facultatif pour le repli.
+  async function corrigerPaquet(u8, fecTexte) {
+    const estZip = u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04;
+    let fichiers = null;
+    let asciiNom = null;
+    let ascii;
+    if (estZip) {
+      fichiers = await unzip(u8);
+      const cand = fichiers.filter((f) => /\.txt$/i.test(f.name));
+      const q = cand.find((f) => estAsciiQuadra(latin1.decode(f.data)));
+      if (!q) return { estQuadra: false, corrigees: 0, manques: [], bytes: u8 };
+      asciiNom = q.name;
+      ascii = latin1.decode(q.data);
+    } else {
+      ascii = latin1.decode(u8);
+      if (!estAsciiQuadra(ascii)) return { estQuadra: false, corrigees: 0, manques: [], bytes: u8 };
+    }
+    let map = new Map();
+    try {
+      map = await mapAchats();
+    } catch (e) {
+      if (!fecTexte) throw e;
+    }
+    if (fecTexte) {
+      const mf = mapDepuisFEC(fecTexte);
+      for (const [k, v] of mf) if (!map.has(k)) map.set(k, v);
+    }
+    if (!map.size) throw new Error('aucune correspondance n° comptable → n° facture');
+    const res = corrigerAscii(ascii, map);
+    let bytes = u8;
+    if (res.corrigees > 0) {
+      bytes = estZip ? zipStore(fichiers.map((f) => (f.name === asciiNom ? { name: f.name, data: latin1.encode(res.texte) } : f))) : latin1.encode(res.texte);
+    }
+    return { estQuadra: true, corrigees: res.corrigees, manques: res.manques, bytes };
+  }
+
   function telecharger(nom, u8, type) {
     const url = URL.createObjectURL(new Blob([u8], { type: type || 'application/octet-stream' }));
     const a = document.createElement('a');
@@ -268,7 +448,21 @@
   }
 
   // --------------------------------------------------------------------------
-  // Interface
+  // Petites notifications
+  // --------------------------------------------------------------------------
+  function toast(texte, kind) {
+    const bg = kind === 'warn' ? '#b45309' : kind === 'err' ? '#b91c1c' : '#047857';
+    const t = el('div', 'position:fixed;left:18px;bottom:18px;z-index:2147483646;max-width:440px;background:' + bg + ';color:#fff;padding:11px 15px;border-radius:8px;font:500 13px/1.4 system-ui,Segoe UI,Arial;box-shadow:0 8px 24px rgba(0,0,0,.3)', texte);
+    document.body.appendChild(t);
+    setTimeout(() => {
+      t.style.transition = 'opacity .4s';
+      t.style.opacity = '0';
+      setTimeout(() => t.remove(), 400);
+    }, 6000);
+  }
+
+  // --------------------------------------------------------------------------
+  // Interface (correction manuelle d'un fichier)
   // --------------------------------------------------------------------------
   function el(tag, css, text) {
     const e = document.createElement(tag);
@@ -283,16 +477,16 @@
       modal.style.display = 'flex';
       return;
     }
-    modal = el('div', 'position:fixed;inset:0;z-index:2147483640;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;font:13px/1.45 system-ui,Segoe UI,Arial');
+    modal = el('div', 'position:fixed;inset:0;z-index:2147483645;background:rgba(15,23,42,.45);display:flex;align-items:center;justify-content:center;font:13px/1.45 system-ui,Segoe UI,Arial');
     const box = el('div', 'background:#fff;border-radius:10px;width:min(640px,94vw);max-height:88vh;display:flex;flex-direction:column;box-shadow:0 18px 50px rgba(0,0,0,.35)');
     const head = el('div', 'display:flex;align-items:center;gap:10px;background:#5b45f5;color:#fff;padding:12px 16px;border-radius:10px 10px 0 0;font-weight:600;font-size:15px');
-    head.append(el('span', 'flex:1', 'Export Quadra — n° de facture dans la colonne Pièce'));
+    head.append(el('span', 'flex:1', 'Corriger un export Quadra déjà enregistré'));
     const x = el('button', 'background:none;border:0;color:#fff;font:700 16px system-ui;cursor:pointer', '✕');
     x.onclick = () => (modal.style.display = 'none');
     head.append(x);
     const body = el('div', 'padding:16px;overflow:auto');
     body.innerHTML =
-      '<p style="margin:0 0 10px;color:#374151">Sélectionnez l\'export Quadra produit par MEG (le ZIP, ou directement le fichier ASCII). Le n° de facture remplacera le n° comptable (ACxxxxxx) dans le champ de référence de fin de ligne. Les PDF ne sont pas modifiés.</p>';
+      '<p style="margin:0 0 10px;color:#374151">En principe, il suffit de cliquer sur « Télécharger les fichiers » : les exports Quadra sont corrigés automatiquement. Cet outil sert à corriger un ZIP/ASCII Quadra déjà enregistré sur le poste. Les PDF ne sont pas modifiés.</p>';
     const champ = (labelTxt, accept) => {
       const wrap = el('label', 'display:block;margin:10px 0;font-weight:600;color:#1f2430');
       wrap.append(el('div', 'margin-bottom:4px', labelTxt));
@@ -303,13 +497,13 @@
       body.append(wrap);
       return inp;
     };
-    const inQuadra = champ('Export Quadra de MEG (.zip ou .txt) — requis', '.zip,.txt');
+    const inQuadra = champ('Export Quadra (.zip ou .txt) — requis', '.zip,.txt');
     const inFec = champ('FEC (facultatif, utilisé seulement si un n° manque dans MEG)', '.txt,.zip');
     const btn = el('button', 'background:#5b45f5;color:#fff;border:0;border-radius:8px;padding:10px 18px;font:600 14px system-ui;cursor:pointer;margin-top:6px', 'Corriger et télécharger');
     body.append(btn);
     const log = el('div', 'margin-top:12px;font-size:12px;color:#374151;white-space:pre-wrap');
     body.append(log);
-    btn.onclick = () => traiter(inQuadra.files[0], inFec.files[0], btn, log);
+    btn.onclick = () => traiterManuel(inQuadra.files[0], inFec.files[0], btn, log);
     box.append(head, body);
     modal.append(box);
     modal.addEventListener('click', (e) => {
@@ -320,82 +514,53 @@
 
   function logLine(log, texte, kind) {
     const color = { ok: '#047857', err: '#b91c1c', warn: '#b45309' }[kind] || '#374151';
-    const d = el('div', `padding:2px 0;color:${color}`, texte);
-    log.appendChild(d);
+    log.appendChild(el('div', `padding:2px 0;color:${color}`, texte));
   }
 
-  async function traiter(fichier, fecFichier, btn, log) {
+  async function lireFec(f) {
+    if (!f) return undefined;
+    const u8 = new Uint8Array(await f.arrayBuffer());
+    if (u8[0] === 0x50 && u8[1] === 0x4b) {
+      const fz = await unzip(u8);
+      const t = fz.find((x) => /\.txt$/i.test(x.name));
+      return t ? latin1.decode(t.data) : '';
+    }
+    return latin1.decode(u8);
+  }
+
+  async function traiterManuel(fichier, fecFichier, btn, log) {
     if (!fichier) {
       logLine(log, 'Choisissez d\'abord l\'export Quadra.', 'warn');
       return;
     }
     btn.disabled = true;
-    const btnTxt = btn.textContent;
+    const t0 = btn.textContent;
     btn.textContent = 'Traitement…';
     log.replaceChildren();
     try {
       const u8 = new Uint8Array(await fichier.arrayBuffer());
-      const estZip = u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04;
-      let fichiers = null; // entrées du zip
-      let asciiNom, ascii;
-      if (estZip) {
-        fichiers = await unzip(u8);
-        const txt = fichiers.find((f) => /\.txt$/i.test(f.name) && !/\.pdf$/i.test(f.name));
-        if (!txt) throw new Error('aucun fichier .txt (ASCII) trouvé dans le ZIP.');
-        asciiNom = txt.name;
-        ascii = latin1.decode(txt.data);
-      } else {
-        asciiNom = fichier.name;
-        ascii = latin1.decode(u8);
+      const fec = await lireFec(fecFichier);
+      const r = await corrigerPaquet(u8, fec);
+      if (!r.estQuadra) {
+        logLine(log, 'Ce fichier n\'est pas un export Quadra (aucune ligne « M » à largeur fixe). Rien à corriger.', 'warn');
+        return;
       }
-      logLine(log, `ASCII lu : ${asciiNom} (${ascii.split(/\r?\n/).filter((l) => l).length} ligne(s)).`);
-
-      // Résolution des n° de facture : MEG d'abord.
-      let map = new Map();
-      try {
-        map = await mapDepuisMeg(entreprise());
-        logLine(log, `MEG : ${map.size} correspondance(s) n° comptable → n° facture.`, 'ok');
-      } catch (e) {
-        logLine(log, 'MEG indisponible (' + (e.message || e) + ').', 'warn');
-      }
-      // Repli FEC pour les codes manquants.
-      if (fecFichier) {
-        const fu8 = new Uint8Array(await fecFichier.arrayBuffer());
-        let fecTxt;
-        if (fu8[0] === 0x50 && fu8[1] === 0x4b) {
-          const fz = await unzip(fu8);
-          const t = fz.find((f) => /\.txt$/i.test(f.name));
-          fecTxt = t ? latin1.decode(t.data) : '';
-        } else fecTxt = latin1.decode(fu8);
-        const mf = mapDepuisFEC(fecTxt);
-        let ajout = 0;
-        for (const [k, v] of mf) if (!map.has(k)) {
-          map.set(k, v);
-          ajout++;
-        }
-        logLine(log, `FEC : ${mf.size} correspondance(s) lues, ${ajout} ajoutée(s) en complément.`, 'ok');
-      }
-      if (!map.size) throw new Error('aucune correspondance n° comptable → n° facture (ni MEG ni FEC).');
-
-      const res = corrigerAscii(ascii, map);
-      logLine(log, `${res.corrigees} ligne(s) corrigée(s).`, 'ok');
-      if (res.manques.length) logLine(log, `${res.manques.length} pièce(s) sans n° de facture trouvé : ${res.manques.join(', ')} (laissées inchangées).`, 'warn');
-
-      // Sortie
+      logLine(log, `${r.corrigees} ligne(s) corrigée(s).`, 'ok');
+      if (r.manques.length) logLine(log, `${r.manques.length} pièce(s) sans n° de facture : ${r.manques.join(', ')} (inchangées).`, 'warn');
+      const estZip = u8[0] === 0x50 && u8[1] === 0x4b;
       const base = (fichier.name || 'export').replace(/\.(zip|txt)$/i, '');
       if (estZip) {
-        const sortie = fichiers.map((f) => (f.name === asciiNom ? { name: f.name, data: latin1.encode(res.texte) } : f));
-        telecharger(base + '_corrige.zip', zipStore(sortie), 'application/zip');
-        logLine(log, `Téléchargé : ${base}_corrige.zip (ASCII corrigé + PDF inchangés).`, 'ok');
+        telecharger(base + '_corrige.zip', r.bytes, 'application/zip');
+        logLine(log, `Téléchargé : ${base}_corrige.zip (PDF inchangés).`, 'ok');
       } else {
-        telecharger(base + '_corrige.txt', latin1.encode(res.texte), 'text/plain');
+        telecharger(base + '_corrige.txt', r.bytes, 'text/plain');
         logLine(log, `Téléchargé : ${base}_corrige.txt`, 'ok');
       }
     } catch (e) {
       logLine(log, 'Erreur : ' + (e.message || e), 'err');
     } finally {
       btn.disabled = false;
-      btn.textContent = btnTxt;
+      btn.textContent = t0;
     }
   }
 
@@ -404,18 +569,23 @@
     const b = el(
       'button',
       'position:fixed;right:18px;bottom:18px;z-index:2147483630;background:#5b45f5;color:#fff;border:0;border-radius:24px;' +
-        'padding:11px 18px;font:600 14px system-ui,Segoe UI,Arial;cursor:pointer;box-shadow:0 8px 24px rgba(91,69,245,.4)',
-      '🔄 Corriger export Quadra'
+        'padding:9px 15px;font:600 13px system-ui,Segoe UI,Arial;cursor:pointer;box-shadow:0 8px 24px rgba(91,69,245,.4);opacity:.85',
+      'Corriger un export Quadra (fichier)'
     );
     b.id = LAUNCH_ID;
     b.type = 'button';
-    b.title = 'Placer le n° de facture dans la colonne Pièce d\'un export Quadra';
+    b.title = 'Corriger un ZIP/ASCII Quadra déjà enregistré (le clic sur « Télécharger les fichiers » corrige déjà automatiquement)';
     b.onclick = ouvrir;
     document.body.appendChild(b);
   }
 
-  (window.ATM && ATM.onReady ? ATM.onReady : (f) => f())(() => {
+  function demarrer() {
     ensureLauncher();
     new MutationObserver(() => ensureLauncher()).observe(document.body, { childList: true, subtree: true });
-  });
+    // préchauffe la correspondance n° comptable → n° facture
+    mapAchats().catch(() => {});
+  }
+
+  if (document.body) (window.ATM && ATM.onReady ? ATM.onReady : (f) => f())(demarrer);
+  else document.addEventListener('DOMContentLoaded', () => (window.ATM && ATM.onReady ? ATM.onReady : (f) => f())(demarrer));
 })();
