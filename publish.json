@@ -8,11 +8,10 @@
   "announcement": null,
   "licenceRequired": false,
   "release": {
-    "version": "2.8.0",
-    "date": "2026-11-27",
+    "version": "2.9.0",
+    "date": "2026-12-01",
     "notes": [
-      "Achats : en cas d'échec passager (ex. identifiant de facture périmé), l'opération est ré-essayée une fois automatiquement après actualisation avant d'afficher une erreur.",
-      "Achats : la consigne « Cochez une ou plusieurs factures » ne chevauche plus le champ Rechercher."
+      "Nouveau : Export Quadra — place le n° de facture (au lieu du n° comptable ACxxxxxx) dans la colonne Pièce. Sur la page Export comptable, bouton « Corriger export Quadra » : sélectionnez le ZIP (ou l'ASCII) produit par MEG, le n° de facture est récupéré dans MEG (repli sur le FEC), le fichier corrigé est retéléchargé, PDF inchangés."
     ]
   },
   "defaultMatches": [
@@ -23,7 +22,8 @@
     "pdf-lib",
     "achats-telechargement",
     "compteurs-dossiers",
-    "otp-remplissage"
+    "otp-remplissage",
+    "quadra-piece"
   ],
   "required": [
     "socle"
@@ -47,6 +47,17 @@
           "type": "module",
           "id": "compteurs-dossiers",
           "label": "Nombre de factures à télécharger dans la liste des dossiers",
+          "default": true
+        }
+      ]
+    },
+    {
+      "group": "Export Quadra",
+      "items": [
+        {
+          "type": "module",
+          "id": "quadra-piece",
+          "label": "Corriger un export Quadra : n° de facture dans la colonne Pièce",
           "default": true
         }
       ]
