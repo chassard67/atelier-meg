@@ -8,12 +8,11 @@
   "announcement": null,
   "licenceRequired": false,
   "release": {
-    "version": "2.10.0",
+    "version": "2.11.0",
     "date": "2026-12-01",
     "notes": [
-      "Nouveau : Export Quadra — place le n° de facture (au lieu du n° comptable ACxxxxxx) dans la colonne Pièce.",
-      "À la volée : sur la page Export comptable, un clic sur « Télécharger les fichiers » d'un export Quadra renvoie directement le fichier corrigé (un seul téléchargement). Les exports FEC et autres formats sont laissés intacts. En cas de souci, le téléchargement normal de MEG est conservé.",
-      "Le n° de facture est récupéré dans MEG (par n° comptable). Un bouton « Corriger un export Quadra (fichier) » permet aussi de corriger un ZIP/ASCII déjà enregistré. Les PDF ne sont jamais modifiés."
+      "Code de sécurité (OTP) : correction — le code ne se remplit plus par erreur dans un autre champ (code postal, n° de compte…) lors du paramétrage d'un compte. Il ne vise plus que le vrai champ de code de sécurité.",
+      "Export Quadra : place le n° de facture (au lieu du n° comptable ACxxxxxx) dans la colonne Pièce. Un clic sur « Télécharger les fichiers » d'un export Quadra renvoie directement le fichier corrigé (un seul téléchargement) ; les exports FEC et autres formats restent intacts ; repli sur le téléchargement normal en cas de souci. Un bouton « Corriger un export Quadra (fichier) » corrige aussi un ZIP/ASCII déjà enregistré. PDF jamais modifiés."
     ]
   },
   "defaultMatches": [
