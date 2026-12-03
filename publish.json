@@ -8,11 +8,10 @@
   "announcement": null,
   "licenceRequired": false,
   "release": {
-    "version": "2.11.0",
-    "date": "2026-12-01",
+    "version": "2.12.0",
+    "date": "2026-12-03",
     "notes": [
-      "Code de sécurité (OTP) : correction — le code ne se remplit plus par erreur dans un autre champ (code postal, n° de compte…) lors du paramétrage d'un compte. Il ne vise plus que le vrai champ de code de sécurité.",
-      "Export Quadra : place le n° de facture (au lieu du n° comptable ACxxxxxx) dans la colonne Pièce. Un clic sur « Télécharger les fichiers » d'un export Quadra renvoie directement le fichier corrigé (un seul téléchargement) ; les exports FEC et autres formats restent intacts ; repli sur le téléchargement normal en cas de souci. Un bouton « Corriger un export Quadra (fichier) » corrige aussi un ZIP/ASCII déjà enregistré. PDF jamais modifiés."
+      "Nouveau : filtrer la liste des dossiers (sélecteur d'en-tête) par n° de dossier et par utilisateur (client du dossier, ex. « Caroline Adamo »). Les n° viennent des licences du cabinet ; les utilisateurs de chaque dossier sont chargés à la demande puis mis en cache."
     ]
   },
   "defaultMatches": [
@@ -24,7 +23,8 @@
     "achats-telechargement",
     "compteurs-dossiers",
     "otp-remplissage",
-    "quadra-piece"
+    "quadra-piece",
+    "filtre-dossiers"
   ],
   "required": [
     "socle"
@@ -48,6 +48,12 @@
           "type": "module",
           "id": "compteurs-dossiers",
           "label": "Nombre de factures à télécharger dans la liste des dossiers",
+          "default": true
+        },
+        {
+          "type": "module",
+          "id": "filtre-dossiers",
+          "label": "Filtrer la liste des dossiers par n° de dossier et par utilisateur",
           "default": true
         }
       ]
